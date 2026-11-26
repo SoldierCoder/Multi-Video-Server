@@ -107,6 +107,9 @@ defmodule VideoServer.TenancyTest do
     end
   end
 
+  defp tenant_dirs(%{tenant: t}),
+    do: Path.join([Storage.root(), t.id, "*"]) |> Path.wildcard() |> Enum.sort()
+
   describe "catalog isolation" do
     setup do
       a = tenant_fixture()
@@ -157,6 +160,28 @@ defmodule VideoServer.TenancyTest do
                Catalog.create_movie(a.admin_scope, %{"title" => "x"}, upload_fixture("evil.exe"))
 
       # The failed upload left no row behind
+      assert length(Catalog.list_movies(a.admin_scope)) == 1
+    end
+
+    test "invalid metadata is rejected before any file is written", %{a: a} do
+      before = tenant_dirs(a)
+
+      assert {:error, %Ecto.Changeset{}} =
+               Catalog.create_movie(a.admin_scope, %{"title" => ""}, upload_fixture())
+
+      assert tenant_dirs(a) == before
+    end
+
+    test "a failed copy leaves neither a row nor a directory", %{a: a} do
+      before = tenant_dirs(a)
+
+      missing = %{
+        path: Path.join(System.tmp_dir!(), "gone-#{System.unique_integer()}.mp4"),
+        filename: "m.mp4"
+      }
+
+      assert {:error, :enoent} = Catalog.create_movie(a.admin_scope, %{"title" => "x"}, missing)
+      assert tenant_dirs(a) == before
       assert length(Catalog.list_movies(a.admin_scope)) == 1
     end
 

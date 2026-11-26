@@ -36,31 +36,33 @@ defmodule VideoServer.Catalog do
   def change_movie(movie \\ %Movie{}, attrs \\ %{}), do: Movie.changeset(movie, attrs)
 
   @doc """
-  Stores the uploaded file and enqueues transcoding atomically: if copying the
-  file or inserting the job fails, the movie row is rolled back.
+  Stores the uploaded file, then inserts the movie and its transcode job in one
+  transaction.
+
+  The copy happens *before* the transaction on purpose: copying a multi-GB file
+  can take far longer than a DB connection may be held. If the insert fails, the
+  copied file is removed, so there are never orphaned rows or files.
   """
   def create_movie(%Scope{} = scope, attrs, %{path: path, filename: filename}) do
     if Scope.admin?(scope) do
-      Multi.new()
-      |> Multi.insert(:movie, Movie.changeset(%Movie{tenant_id: scope.tenant.id}, attrs))
-      |> Multi.run(:stored, fn repo, %{movie: movie} ->
-        with {:ok, name} <- Storage.store_source(movie, path, filename) do
-          movie |> Movie.status_changeset(%{source_filename: name}) |> repo.update()
+      movie = %Movie{id: Ecto.UUID.generate(), tenant_id: scope.tenant.id}
+      changeset = Movie.changeset(movie, attrs)
+
+      with {:ok, _} <- Ecto.Changeset.apply_action(changeset, :insert),
+           {:ok, name} <- Storage.store_source(movie, path, filename) do
+        Multi.new()
+        |> Multi.insert(:movie, Ecto.Changeset.put_change(changeset, :source_filename, name))
+        |> Oban.insert(:job, fn %{movie: m} -> TranscodeWorker.new(%{movie_id: m.id}) end)
+        |> Repo.transaction()
+        |> case do
+          {:ok, %{movie: movie}} ->
+            broadcast(movie)
+            {:ok, movie}
+
+          {:error, _step, reason, _} ->
+            Storage.delete(movie)
+            {:error, reason}
         end
-      end)
-      |> Oban.insert(:job, fn %{movie: m} -> TranscodeWorker.new(%{movie_id: m.id}) end)
-      |> Repo.transaction()
-      |> case do
-        {:ok, %{stored: movie}} ->
-          broadcast(movie)
-          {:ok, movie}
-
-        {:error, :movie, cs, _} ->
-          {:error, cs}
-
-        {:error, _step, reason, %{movie: movie}} ->
-          Storage.delete(movie)
-          {:error, reason}
       end
     else
       {:error, :forbidden}

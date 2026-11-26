@@ -28,6 +28,10 @@ defmodule VideoServer.Media.Storage do
       with :ok <- File.mkdir_p(dir),
            {:ok, _} <- File.copy(tmp_path, Path.join(dir, name)) do
         {:ok, name}
+      else
+        error ->
+          delete(movie)
+          error
       end
     else
       {:error, :unsupported_format}
